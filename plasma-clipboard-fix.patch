@@ -1,0 +1,82 @@
+diff --git a/src/PlasmaScreencastV1Session.cpp b/src/PlasmaScreencastV1Session.cpp
+index 9abfc6c..9315045 100644
+--- a/src/PlasmaScreencastV1Session.cpp
++++ b/src/PlasmaScreencastV1Session.cpp
+@@ -4,7 +4,9 @@
+ 
+ #include "PlasmaScreencastV1Session.h"
+ 
++#include <QClipboard>
+ #include <QGuiApplication>
++#include <QMimeData>
+ #include <QMouseEvent>
+ #include <QQueue>
+ #include <QWaylandClientExtensionTemplate>
+@@ -14,6 +16,8 @@
+ #include <sys/mman.h>
+ #include <xkbcommon/xkbcommon.h>
+ 
++#include <KSystemClipboard>
++
+ #include "qwayland-fake-input.h"
+ #include "qwayland-wayland.h"
+ #include "screencasting_p.h"
+@@ -163,6 +167,25 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
+     , d(std::make_unique<Private>())
+ {
+     d->remoteInterface = new FakeInput();
++
++    connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](auto mode) {
++        if (mode != QClipboard::Clipboard) {
++            return;
++        }
++
++        const auto *data = KSystemClipboard::instance()->mimeData(mode);
++        if (!data) {
++            return;
++        }
++
++        // KSystemClipboard keeps ownership of returned mime data.
++        auto newData = new QMimeData();
++        for (const auto &format : data->formats()) {
++            newData->setData(format, data->data(format));
++        }
++
++        Q_EMIT clipboardDataChanged(newData);
++    });
+ }
+ 
+ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
+@@ -216,6 +239,9 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+             return;
+         }
+         uint state = me->type() == QEvent::MouseButtonPress ? 1 : 0;
++        const auto position = me->position();
++        auto logicalPosition = QPointF{(position.x() / size().width()) * logicalSize().width(), (position.y() / size().height()) * logicalSize().height()};
++        d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(logicalPosition.x()), wl_fixed_from_double(logicalPosition.y()));
+         d->remoteInterface->button(button, state);
+         break;
+     }
+@@ -223,7 +249,7 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+         auto me = std::static_pointer_cast<QMouseEvent>(event);
+         auto position = me->position();
+         auto logicalPosition = QPointF{(position.x() / size().width()) * logicalSize().width(), (position.y() / size().height()) * logicalSize().height()};
+-        d->remoteInterface->pointer_motion_absolute(logicalPosition.x(), logicalPosition.y());
++        d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(logicalPosition.x()), wl_fixed_from_double(logicalPosition.y()));
+         break;
+     }
+     case QEvent::Wheel: {
+@@ -278,7 +304,12 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+ 
+ void PlasmaScreencastV1Session::setClipboardData(std::unique_ptr<QMimeData> data)
+ {
+-    Q_UNUSED(data);
++    // KSystemClipboard takes ownership
++    if (data) {
++        KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
++    } else {
++        KSystemClipboard::instance()->clear(QClipboard::Clipboard);
++    }
+ }
+ 
+ void PlasmaScreencastV1Session::onPacketReceived(const PipeWireEncodedStream::Packet &data)

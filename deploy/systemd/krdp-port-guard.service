@@ -1,0 +1,7 @@
+[Unit]
+Description=Kill stale processes on RDP port 3389 before krdp server starts
+Before=app-org.kde.krdpserver.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'pkill -9 -f "^/home/erast/.local/bin/krdpserver --monitor" 2>/dev/null; fuser -k -n tcp 3389 2>/dev/null; sleep 1; exit 0'

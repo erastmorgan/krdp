@@ -1,0 +1,7 @@
+[Unit]
+Description=KRDP guard health check
+After=app-org.kde.krdpserver.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/erast/.local/bin/krdp-guard.sh
