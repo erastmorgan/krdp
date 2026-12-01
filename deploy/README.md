@@ -98,9 +98,33 @@ Then:
 1. In **System Settings → Remote Desktop**, add a user with a password. Do
    not enable or disable the server from there afterwards if you change the
    drop-ins; it only starts and stops this same unit.
-2. Connect once with an RDP client. Plasma shows a **"Remote control
-   requested"** dialog: allow it and tick **"Allow restoring on future
-   sessions"**, so later connections get input without the dialog.
+2. Pre-authorize krdp in the portal, so the **"Remote control requested"**
+   dialog never appears and every RDP session gets screen and input access
+   right away:
+
+   ```bash
+   PS=org.freedesktop.impl.portal.PermissionStore
+   for id in org.kde.krdp-server org.kde.krdpserver; do
+       busctl --user call $PS /org/freedesktop/impl/portal/PermissionStore $PS \
+           SetPermission sbssas kde-authorized true remote-desktop "$id" 1 yes
+   done
+   ```
+
+   Both IDs are needed. krdp normally reaches the portal as
+   `org.kde.krdp-server`, but if its app-ID registration races at login it
+   is identified by its systemd unit as `org.kde.krdpserver`. The KDE portal
+   skips the dialog only for an exact app-ID match; the saved restore token
+   alone is not enough, because the portal drops it whenever the requested
+   devices, screen sharing or clipboard settings differ.
+
+   Check:
+
+   ```bash
+   busctl --user call $PS /org/freedesktop/impl/portal/PermissionStore $PS \
+       Lookup ss kde-authorized remote-desktop
+   ```
+
+   To revoke, use `DeletePermission sss kde-authorized remote-desktop <id>`.
 
 Do not add `--plasma` to `ExecStart`: in that mode Plasma 6.5 never grants
 fake input permission and new sessions can get a black screen.
@@ -145,3 +169,30 @@ rm ~/.local/lib/libKRdp.so* ~/.local/lib/libkrdp_clipfix.so
 systemctl --user daemon-reload
 systemctl --user restart app-org.kde.krdpserver.service   # back to the distro krdp
 ```
+
+## Tests
+
+Run before every change is deployed:
+
+```bash
+tests/run-tests.sh            # static + unit: repository checks, build, unit tests
+tests/run-tests.sh live       # installed and running system on this machine
+tests/run-tests.sh all        # everything
+```
+
+- **static** checks that the fixes are still in place (continuous wheel
+  axis, key de-duplication, persistent portal permissions, SPS/PPS seeding,
+  IDR wait, GFX caps ranking), that the systemd drop-ins keep `--plasma` out
+  and pin `~/.local/lib`, that scripts parse and the docs/licensing are
+  complete.
+- **unit** builds krdp with `BUILD_TESTING=ON` into `build-tests/` (it never
+  installs anything) and runs the QtTest suites in `autotests/`:
+  wheel conversion, key de-duplication, H.264 NAL parsing, SPS/PPS
+  injection and GFX caps selection. It also test-builds the clipfix library
+  with the command from step 3.
+- **live** is read-only and checks the running server: the patched
+  `libKRdp` and clipfix are loaded, port 3389 is served, the guard timer
+  runs, the portal pre-authorization exists for both app IDs, and the
+  installed files are identical to `deploy/`.
+
+The exit code is the number of failed checks.
