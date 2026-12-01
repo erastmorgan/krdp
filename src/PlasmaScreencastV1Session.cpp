@@ -4,7 +4,10 @@
 
 #include "PlasmaScreencastV1Session.h"
 
+#include <QClipboard>
+#include <QCryptographicHash>
 #include <QGuiApplication>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QQueue>
 #include <QWaylandClientExtensionTemplate>
@@ -13,6 +16,8 @@
 #include <linux/input-event-codes.h>
 #include <sys/mman.h>
 #include <xkbcommon/xkbcommon.h>
+
+#include <KSystemClipboard>
 
 #include "qwayland-fake-input.h"
 #include "qwayland-wayland.h"
@@ -148,6 +153,34 @@ private:
     ScopedXKBState m_state;
 };
 
+static QMimeData *cloneMimeData(const QMimeData *data)
+{
+    auto newData = new QMimeData();
+    for (const auto &format : data->formats()) {
+        newData->setData(format, data->data(format));
+    }
+    return newData;
+}
+
+static QByteArray clipboardFingerprint(const QMimeData *data)
+{
+    if (!data) {
+        return {};
+    }
+
+    auto formats = data->formats();
+    formats.sort();
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const auto &format : formats) {
+        hash.addData(format.toUtf8());
+        hash.addData(QByteArrayView("\0", 1));
+        hash.addData(data->data(format));
+        hash.addData(QByteArrayView("\0", 1));
+    }
+    return hash.result();
+}
+
 class KRDP_NO_EXPORT PlasmaScreencastV1Session::Private
 {
 public:
@@ -156,6 +189,8 @@ public:
     Screencasting m_screencasting;
     ScreencastingStream *request = nullptr;
     FakeInput *remoteInterface = nullptr;
+    bool ignoreNextSystemClipboardChange = false;
+    QByteArray lastSystemClipboardFingerprint;
 };
 
 PlasmaScreencastV1Session::PlasmaScreencastV1Session()
@@ -163,6 +198,28 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
     , d(std::make_unique<Private>())
 {
     d->remoteInterface = new FakeInput();
+
+    connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](auto mode) {
+        if (mode != QClipboard::Clipboard) {
+            return;
+        }
+
+        const auto *data = KSystemClipboard::instance()->mimeData(mode);
+        const auto fingerprint = clipboardFingerprint(data);
+
+        if (d->ignoreNextSystemClipboardChange) {
+            d->ignoreNextSystemClipboardChange = false;
+            d->lastSystemClipboardFingerprint = fingerprint;
+            return;
+        }
+
+        if (!data || fingerprint.isEmpty() || d->lastSystemClipboardFingerprint == fingerprint) {
+            return;
+        }
+
+        d->lastSystemClipboardFingerprint = fingerprint;
+        Q_EMIT clipboardDataChanged(cloneMimeData(data));
+    });
 }
 
 PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
@@ -278,7 +335,15 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
 
 void PlasmaScreencastV1Session::setClipboardData(std::unique_ptr<QMimeData> data)
 {
-    Q_UNUSED(data);
+    d->ignoreNextSystemClipboardChange = true;
+    d->lastSystemClipboardFingerprint = clipboardFingerprint(data.get());
+
+    // KSystemClipboard takes ownership
+    if (data) {
+        KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
+    } else {
+        KSystemClipboard::instance()->clear(QClipboard::Clipboard);
+    }
 }
 
 void PlasmaScreencastV1Session::onPacketReceived(const PipeWireEncodedStream::Packet &data)

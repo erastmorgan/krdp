@@ -10,9 +10,12 @@
 #include "VideoStream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <utility>
 
 #include <QDateTime>
+#include <QMutex>
 #include <QQueue>
 
 #include <freerdp/freerdp.h>
@@ -98,6 +101,124 @@ struct Surface {
     QSize size;
 };
 
+// The encoder backing this stream (KPipeWire's PipeWireEncodedStream) does not
+// reliably repeat the H.264 SPS/PPS parameter sets with every keyframe it
+// hands us - sometimes a keyframe's bitstream is missing them entirely. A
+// strict RDPGFX client has no other way to obtain them (RDPGFX has no
+// separate out-of-band codec-extradata PDU), so it fails to decode every
+// single frame for the rest of that connection and the screen just stays
+// black. Since the client-visible profile/level/resolution are constant for
+// the process lifetime, once we've seen a valid parameter set from any
+// frame on any connection we can keep reusing it and splice it in front of
+// any later keyframe that lacks its own.
+QMutex g_parameterSetMutex;
+// Seeded with a known-good SPS/PPS pair captured from a session where the
+// encoder did emit them, matching this server's current fixed encoding
+// configuration (1440x900, H.264 Constrained Baseline profile, level 6.1).
+// This is only ever used until a genuine pair is captured live from the
+// stream itself (see ensureParameterSets() below), which then takes over -
+// so this stays correct even if the configuration changes, as long as at
+// least one keyframe per process lifetime happens to carry its own headers.
+// Without this seed, sessions where that never happens (observed to be the
+// common case) would have no parameter sets to inject into the very first
+// keyframe and stay undecodable - i.e. a black screen - for their entire
+// duration.
+QByteArray g_cachedParameterSets = QByteArray::fromHex(
+    "0000016742c03dda01681cfe784000000300400001f423c2010a8000"
+    "00000168ce0fc8");
+
+// Splits an Annex-B byte stream into its NAL units, each returned including
+// its leading start code (3 or 4 zero/one bytes).
+QList<QByteArray> splitAnnexBNalUnits(const QByteArray &data)
+{
+    QList<int> starts;
+    for (int i = 0; i + 2 < data.size(); ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            starts.append(i);
+        }
+    }
+
+    QList<QByteArray> units;
+    units.reserve(starts.size());
+    for (int i = 0; i < starts.size(); ++i) {
+        const int begin = starts[i];
+        const int end = (i + 1 < starts.size()) ? starts[i + 1] : data.size();
+        units.append(data.mid(begin, end - begin));
+    }
+    return units;
+}
+
+// Whether this frame's data contains an IDR slice (NAL type 5) anywhere.
+bool containsIdrSlice(const QByteArray &data)
+{
+    for (const auto &unit : splitAnnexBNalUnits(data)) {
+        if (unit.size() > 3 && (static_cast<uint8_t>(unit[3]) & 0x1F) == 5) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Looks at the NAL units in an already-encoded frame, remembers any SPS/PPS
+// units it finds for future use, and - only for frames that contain an IDR
+// slice (NAL type 5) without their own parameter sets - prepends the last
+// known-good ones so the frame is self-contained and decodable on its own.
+//
+// This deliberately looks at the actual NAL unit types rather than trusting
+// VideoFrame::isKeyFrame: that flag comes straight from the encoder and does
+// not reliably line up with which frame actually carries the IDR slice here,
+// so gating on it left the real IDR frame without its injected parameters.
+QByteArray ensureParameterSets(const VideoFrame &frame)
+{
+    bool hasIdr = false;
+    bool hasSps = false;
+    bool hasPps = false;
+    QByteArray parameterSets;
+    for (const auto &unit : splitAnnexBNalUnits(frame.data)) {
+        if (unit.size() <= 3) {
+            continue;
+        }
+        const auto nalType = static_cast<uint8_t>(unit[3]) & 0x1F;
+        if (nalType == 5) {
+            hasIdr = true;
+        } else if (nalType == 7 || nalType == 8) {
+            hasSps = hasSps || nalType == 7;
+            hasPps = hasPps || nalType == 8;
+            parameterSets += unit;
+        }
+    }
+
+    if (hasSps && hasPps) {
+        // Only ever replace the cache with a complete, matching SPS+PPS pair
+        // captured together from the same frame - caching a partial set (e.g.
+        // a frame that happened to carry only one of the two) would poison
+        // this process-global cache for every later connection that needs an
+        // injected parameter set, since there is no way to tell a stray/
+        // incomplete capture apart from a good one after the fact.
+        QMutexLocker locker(&g_parameterSetMutex);
+        g_cachedParameterSets = parameterSets;
+    }
+
+    if (!hasIdr || (hasSps && hasPps)) {
+        return frame.data;
+    }
+
+    QByteArray cached;
+    {
+        QMutexLocker locker(&g_parameterSetMutex);
+        cached = g_cachedParameterSets;
+    }
+
+    if (cached.isEmpty()) {
+        // We've never seen a parameter set from any frame yet - nothing to
+        // inject.
+        return frame.data;
+    }
+
+    qCWarning(KRDP) << "IDR frame is missing its own SPS/PPS; injecting the last known parameter sets so the client can still decode it";
+    return cached + frame.data;
+}
+
 struct FrameRateEstimate {
     clk::system_clock::time_point timeStamp;
     int estimate = 0;
@@ -121,6 +242,23 @@ public:
     bool pendingReset = true;
     bool enabled = false;
     bool capsConfirmed = false;
+    // Set while the client has signalled SUSPEND_FRAME_ACKNOWLEDGEMENT (e.g. its
+    // window is minimized). While suspended we stop encoding and ignore stale
+    // frame-rate/delay accounting so a burst of backlog built up before the
+    // suspend can't crash the post-resume frame rate estimate to 1 fps and get
+    // the session stuck with a black screen.
+    bool suspended = false;
+
+    // KWin appears to serve one continuous, shared capture/encode stream for
+    // the desktop rather than starting a fresh one per RDP connection: a
+    // brand new connection can start receiving plain delta frames (NAL type
+    // 1) with no IDR (type 5) ever having been sent to it, which is
+    // undecodable by definition (nothing to apply the delta to) and was the
+    // real cause behind sessions being stuck black from frame 0 onward. Drop
+    // frames until the first genuine IDR shows up (the shared stream does
+    // still emit them periodically) instead of forwarding something no
+    // client could ever make sense of - see sendFrame().
+    bool receivedFirstIdr = false;
 
     std::jthread frameSubmissionThread;
     std::mutex frameQueueMutex;
@@ -313,8 +451,26 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
         return CHANNEL_RC_INITIALIZATION_ERROR;
     }
 
-    auto maxVersion = std::max_element(capsInformation.begin(), capsInformation.end(), [](const auto &first, const auto &second) {
-        return first.version < second.version;
+    // Rank only by version among capsets that actually advertise AVC+YUV420
+    // support. A capset with a numerically higher but unrecognized/unsupported
+    // version (avcSupported/yuv420Supported false) must never outrank a working
+    // one, or CapsConfirm negotiates a codec the client can't decode and the
+    // session looks connected while the screen stays black.
+    //
+    // Additionally, versions newer than RDPGFX_CAPVERSION_104 are untested in
+    // this environment: 104 is what has reliably rendered here, while picking
+    // a higher-but-supported version (observed: 107) produced a connected
+    // session with a persistently black picture. Until that is root-caused,
+    // prefer the proven 104 over newer supported versions, only falling back
+    // to a newer one if 104 (or lower) isn't offered at all.
+    auto rank = [](const RdpCapsInformation &caps) -> std::pair<int, uint32_t> {
+        if (!(caps.avcSupported && caps.yuv420Supported)) {
+            return {0, caps.version};
+        }
+        return {caps.version <= RDPGFX_CAPVERSION_104 ? 2 : 1, caps.version};
+    };
+    auto maxVersion = std::max_element(capsInformation.begin(), capsInformation.end(), [&rank](const auto &first, const auto &second) {
+        return rank(first) < rank(second);
     });
 
     qCDebug(KRDP) << "Selected caps:" << capVersionToString(maxVersion->version);
@@ -339,8 +495,15 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
     }
 
     if (frameAcknowledge->queueDepth & SUSPEND_FRAME_ACKNOWLEDGEMENT) {
-        qDebug() << "suspend frame ack";
+        // Some versions of Windows App signal suspension spuriously while the window is active.
+        // Keep transmitting: stopping the encoder here leaves the RDP session permanently frozen.
+        qCDebug(KRDP) << "Client requested suspended frame updates; keeping video stream active";
     }
+
+    d->frameDelay = d->encodedFrames - frameAcknowledge->totalFramesDecoded;
+    d->pendingFrames.erase(itr);
+
+    return CHANNEL_RC_OK;
 
     d->frameDelay = d->encodedFrames - frameAcknowledge->totalFramesDecoded;
     d->pendingFrames.erase(itr);
@@ -394,6 +557,17 @@ void VideoStream::sendFrame(const VideoFrame &frame)
         return;
     }
 
+    if (!d->receivedFirstIdr) {
+        if (!containsIdrSlice(frame.data)) {
+            // Not decodable on its own and there is nothing earlier in this
+            // connection to apply it to - drop it and wait for a real IDR.
+            return;
+        }
+        d->receivedFirstIdr = true;
+    }
+
+    const QByteArray fixedData = ensureParameterSets(frame);
+
     if (d->pendingReset) {
         d->pendingReset = false;
         performReset(frame.size);
@@ -431,8 +605,8 @@ void VideoStream::sendFrame(const VideoFrame &frame)
     RDPGFX_AVC420_BITMAP_STREAM avcStream;
     surfaceCommand.extra = &avcStream;
 
-    avcStream.data = (BYTE *)frame.data.data();
-    avcStream.length = frame.data.length();
+    avcStream.data = (BYTE *)fixedData.data();
+    avcStream.length = fixedData.length();
 
     avcStream.meta.numRegionRects = 1;
     auto rects = std::make_unique<RECTANGLE_16[]>(1);

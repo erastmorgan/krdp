@@ -1,9 +1,14 @@
+
 // SPDX-FileCopyrightText: 2023 Arjen Hiemstra <ahiemstra@heimr.nl>
 //
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 #include "PortalSession.h"
 
+#include <chrono>
+
+#include <QClipboard>
+#include <QCryptographicHash>
 #include <QGuiApplication>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -71,6 +76,35 @@ void PortalRequest::onFinished(uint code, const QVariantMap &result)
     deleteLater();
 }
 
+static QMimeData *cloneMimeData(const QMimeData *data)
+{
+    auto newData = new QMimeData();
+    const auto formats = data->formats();
+    for (const auto &format : formats) {
+        newData->setData(format, data->data(format));
+    }
+    return newData;
+}
+
+static QByteArray clipboardFingerprint(const QMimeData *data)
+{
+    if (!data) {
+        return {};
+    }
+
+    auto formats = data->formats();
+    formats.sort();
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const auto &format : formats) {
+        hash.addData(format.toUtf8());
+        hash.addData(QByteArrayView("\0", 1));
+        hash.addData(data->data(format));
+        hash.addData(QByteArrayView("\0", 1));
+    }
+    return hash.result();
+}
+
 class KRDP_NO_EXPORT PortalSession::Private
 {
 public:
@@ -80,8 +114,22 @@ public:
     std::unique_ptr<OrgFreedesktopPortalScreenCastInterface> screencastInterface;
 
     bool ignoreNextSystemClipboardChange = false;
+    QByteArray lastSystemClipboardFingerprint;
 
     QDBusObjectPath sessionPath;
+
+    // Duplicate-keypress suppression: under a bad/lossy connection some RDP
+    // clients (or the portal/compositor input path itself) can end up
+    // resending the exact same key event, which shows up to the user as a
+    // single keystroke typing the same character several times in a row.
+    // A legitimate physical key repeat is not affected by a window this
+    // short - even fast autorepeat/typing produces successive events tens
+    // of milliseconds apart at minimum, well above this threshold.
+    static constexpr auto duplicateKeyEventWindow = std::chrono::milliseconds(20);
+    bool lastKeyEventIsScanCode = false;
+    quint32 lastKeyEventCode = 0;
+    int lastKeyEventState = -1;
+    std::chrono::steady_clock::time_point lastKeyEventTime{};
 };
 
 QString createHandleToken()
@@ -102,21 +150,20 @@ PortalSession::PortalSession()
         }
 
         auto data = KSystemClipboard::instance()->mimeData(mode);
-        if (!data) {
+        const auto fingerprint = clipboardFingerprint(data);
+
+        if (d->ignoreNextSystemClipboardChange) {
+            d->ignoreNextSystemClipboardChange = false;
+            d->lastSystemClipboardFingerprint = fingerprint;
             return;
         }
 
-        // KSystemClipboard takes ownership of any QMimeData passed to it but
-        // does not relinquish ownership over anything it returns. So manually
-        // copy over the contents to a new instance of QMimeData so we can keep
-        // the semantics the same.
-        auto newData = new QMimeData();
-        const auto formats = data->formats();
-        for (auto format : formats) {
-            newData->setData(format, data->data(format));
+        if (!data || fingerprint.isEmpty() || d->lastSystemClipboardFingerprint == fingerprint) {
+            return;
         }
 
-        Q_EMIT clipboardDataChanged(newData);
+        d->lastSystemClipboardFingerprint = fingerprint;
+        Q_EMIT clipboardDataChanged(cloneMimeData(data));
     });
 
     if (!d->remoteInterface->isValid() || !d->screencastInterface->isValid()) {
@@ -185,13 +232,23 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
         break;
     }
     case QEvent::Wheel: {
+        // NotifyPointerAxisDiscrete (one call per wheel "click"/step) is the
+        // architecturally correct call here, but scrolling through it turned
+        // out to require an excessive amount of wheel movement to move the
+        // page at all - most likely a scaling bug on the portal/KWin side of
+        // that specific call rather than in the step count we send. Using
+        // the continuous NotifyPointerAxis instead, scaled to roughly the
+        // same units as pointer motion (see its docs), works around that.
+        // NotifyPointerAxis is documented as a touchpad-style motion vector,
+        // which the backend applies with the opposite sign convention from
+        // NotifyPointerAxisDiscrete's wheel "steps" (matching the classic
+        // natural-scrolling-vs-wheel direction difference) - negate to match
+        // the direction the discrete call used to produce.
         auto we = std::static_pointer_cast<QWheelEvent>(event);
         auto delta = we->angleDelta();
-        if (delta.y() != 0) {
-            d->remoteInterface->NotifyPointerAxisDiscrete(d->sessionPath, QVariantMap{}, 0 /* Vertical */, delta.y() / 120);
-        }
-        if (delta.x() != 0) {
-            d->remoteInterface->NotifyPointerAxisDiscrete(d->sessionPath, QVariantMap{}, 1 /* Horizontal */, delta.x() / 120);
+        constexpr double stepsToMotionUnits = -15.0 / 120.0;
+        if (delta.y() != 0 || delta.x() != 0) {
+            d->remoteInterface->NotifyPointerAxis(d->sessionPath, QVariantMap{}, delta.x() * stepsToMotionUnits, delta.y() * stepsToMotionUnits);
         }
         break;
     }
@@ -200,10 +257,28 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
         auto ke = std::static_pointer_cast<QKeyEvent>(event);
         auto state = ke->type() == QEvent::KeyPress ? 1 : 0;
 
-        if (ke->nativeScanCode()) {
-            d->remoteInterface->NotifyKeyboardKeycode(d->sessionPath, QVariantMap{}, ke->nativeScanCode(), state);
+        const bool isScanCode = ke->nativeScanCode() != 0;
+        const quint32 code = isScanCode ? ke->nativeScanCode() : ke->nativeVirtualKey();
+        const auto now = std::chrono::steady_clock::now();
+
+        if (isScanCode == d->lastKeyEventIsScanCode && code == d->lastKeyEventCode && state == d->lastKeyEventState
+            && (now - d->lastKeyEventTime) < Private::duplicateKeyEventWindow) {
+            // Exact duplicate of the previous key event arriving implausibly
+            // fast for a real keypress - most likely a retransmitted/replayed
+            // input PDU from a lossy connection. Drop it to avoid the key
+            // appearing to type itself multiple times.
+            break;
+        }
+
+        d->lastKeyEventIsScanCode = isScanCode;
+        d->lastKeyEventCode = code;
+        d->lastKeyEventState = state;
+        d->lastKeyEventTime = now;
+
+        if (isScanCode) {
+            d->remoteInterface->NotifyKeyboardKeycode(d->sessionPath, QVariantMap{}, code, state);
         } else {
-            d->remoteInterface->NotifyKeyboardKeysym(d->sessionPath, QVariantMap{}, ke->nativeVirtualKey(), state);
+            d->remoteInterface->NotifyKeyboardKeysym(d->sessionPath, QVariantMap{}, code, state);
         }
         break;
     }
@@ -214,6 +289,9 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
 
 void PortalSession::setClipboardData(std::unique_ptr<QMimeData> data)
 {
+    d->ignoreNextSystemClipboardChange = true;
+    d->lastSystemClipboardFingerprint = clipboardFingerprint(data.get());
+
     // KSystemClipboard takes ownership
     if (data) {
         KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
@@ -265,12 +343,17 @@ void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
         return;
     }
 
-    QVariantMap parameters;
+    // cursor_mode 4 = Metadata: send cursor shape/position as separate
+    // metadata (like PlasmaScreencastV1Session's Screencasting::Metadata)
+    // instead of leaving it at the backend's default, which does not
+    // include cursor shape updates at all - without this the client's
+    // pointer never changes shape.
+    QVariantMap parameters{{QStringLiteral("cursor_mode"), 4u}};
     if (virtualMonitor()) {
-        parameters = {{QStringLiteral("types"), 4u}}; // VIRTUAL
+        parameters[QStringLiteral("types")] = 4u; // VIRTUAL
     } else {
-        parameters = {{QStringLiteral("types"), 1u}, // MONITOR
-                      {QStringLiteral("multiple"), activeStream() >= 0}};
+        parameters[QStringLiteral("types")] = 1u; // MONITOR
+        parameters[QStringLiteral("multiple")] = activeStream() >= 0;
     }
 
     new PortalRequest(d->screencastInterface->SelectSources(d->sessionPath, parameters), this, &PortalSession::onSourcesSelected);
