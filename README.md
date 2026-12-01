@@ -1,5 +1,9 @@
 # KRdp
 
+> **Custom build.** This fork carries local fixes for running krdp in portal
+> mode over RDP, plus a self-healing user service setup. See
+> [deploy/README.md](deploy/README.md) for installation.
+
 Library and examples for creating an RDP server.
 
 
