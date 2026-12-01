@@ -25,9 +25,9 @@
 
 #include <KSystemClipboard>
 
-#include "/home/erast/Development/_rdpfix/krdp/src/Clipboard.h"
-#include "/home/erast/Development/_rdpfix/krdp/src/PeerContext_p.h"
-#include "/home/erast/Development/_rdpfix/krdp/src/RdpConnection.h"
+#include "Clipboard.h"
+#include "PeerContext_p.h"
+#include "RdpConnection.h"
 
 namespace KRdp
 {
