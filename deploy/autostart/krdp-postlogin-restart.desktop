@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KRDP Post-login Restart
+Exec=/home/erast/.local/bin/krdp-postlogin-restart.sh
+X-KDE-autostart-phase=2
+OnlyShowIn=KDE;
+NoDisplay=true
+
