@@ -20,6 +20,7 @@
 #include <KSharedConfig>
 #include <KSystemClipboard>
 
+#include "InputFilters_p.h"
 #include "PortalSession_p.h"
 #include "VideoFrame.h"
 #include "krdp_logging.h"
@@ -118,18 +119,7 @@ public:
 
     QDBusObjectPath sessionPath;
 
-    // Duplicate-keypress suppression: under a bad/lossy connection some RDP
-    // clients (or the portal/compositor input path itself) can end up
-    // resending the exact same key event, which shows up to the user as a
-    // single keystroke typing the same character several times in a row.
-    // A legitimate physical key repeat is not affected by a window this
-    // short - even fast autorepeat/typing produces successive events tens
-    // of milliseconds apart at minimum, well above this threshold.
-    static constexpr auto duplicateKeyEventWindow = std::chrono::milliseconds(20);
-    bool lastKeyEventIsScanCode = false;
-    quint32 lastKeyEventCode = 0;
-    int lastKeyEventState = -1;
-    std::chrono::steady_clock::time_point lastKeyEventTime{};
+    Detail::KeyEventDeduplicator keyDeduplicator;
 };
 
 QString createHandleToken()
@@ -245,10 +235,10 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
         // natural-scrolling-vs-wheel direction difference) - negate to match
         // the direction the discrete call used to produce.
         auto we = std::static_pointer_cast<QWheelEvent>(event);
-        auto delta = we->angleDelta();
-        constexpr double stepsToMotionUnits = -15.0 / 120.0;
+        const auto delta = we->angleDelta();
         if (delta.y() != 0 || delta.x() != 0) {
-            d->remoteInterface->NotifyPointerAxis(d->sessionPath, QVariantMap{}, delta.x() * stepsToMotionUnits, delta.y() * stepsToMotionUnits);
+            const auto motion = Detail::wheelAngleDeltaToAxisMotion(delta);
+            d->remoteInterface->NotifyPointerAxis(d->sessionPath, QVariantMap{}, motion.x(), motion.y());
         }
         break;
     }
@@ -259,21 +249,12 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
 
         const bool isScanCode = ke->nativeScanCode() != 0;
         const quint32 code = isScanCode ? ke->nativeScanCode() : ke->nativeVirtualKey();
-        const auto now = std::chrono::steady_clock::now();
-
-        if (isScanCode == d->lastKeyEventIsScanCode && code == d->lastKeyEventCode && state == d->lastKeyEventState
-            && (now - d->lastKeyEventTime) < Private::duplicateKeyEventWindow) {
+        if (!d->keyDeduplicator.accept(isScanCode, code, state, Detail::KeyEventDeduplicator::Clock::now())) {
             // Exact duplicate of the previous key event arriving implausibly
-            // fast for a real keypress - most likely a retransmitted/replayed
-            // input PDU from a lossy connection. Drop it to avoid the key
-            // appearing to type itself multiple times.
+            // fast for a real keypress - most likely a retransmitted input PDU
+            // from a lossy connection. Drop it.
             break;
         }
-
-        d->lastKeyEventIsScanCode = isScanCode;
-        d->lastKeyEventCode = code;
-        d->lastKeyEventState = state;
-        d->lastKeyEventTime = now;
 
         if (isScanCode) {
             d->remoteInterface->NotifyKeyboardKeycode(d->sessionPath, QVariantMap{}, code, state);

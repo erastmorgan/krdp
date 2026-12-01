@@ -29,8 +29,10 @@ target_sources(KRdp PRIVATE
     PeerContext_p.h
     PortalSession.cpp
     PortalSession.h
+    InputFilters_p.h
     VideoStream.cpp
     VideoStream.h
+    VideoStreamHelpers_p.h
     Cursor.cpp
     Cursor.h
     NetworkDetection.cpp
