@@ -3,7 +3,7 @@ version = 1
 # Own additions on top of upstream KDE krdp are MIT-licensed.
 # Everything else keeps its upstream license (see SPDX headers and LICENSES/).
 [[annotations]]
-path = ["deploy/**", "scripts/**", "docs/**"]
+path = ["deploy/**", "scripts/**", "docs/**", "tests/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 erastmorgan"
 SPDX-License-Identifier = "MIT"
