@@ -19,10 +19,10 @@ mkdir -p "$HOME/.config/systemd/user/app-org.kde.krdpserver.service.d"
 rm -f "$HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/31-cliprdr-debug.conf"
 
 if [ "$KEEP_PRELOAD" = "1" ]; then
-  cat > "$HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/40-clipfix-preload.conf" <<EOF
-[Service]
-Environment=LD_PRELOAD=$HOME/.local/lib/libkrdp_clipfix.so
-EOF
+  # Install the canonical drop-in from deploy/ so tests/run-tests.sh live
+  # does not report drift.
+  sed "s#/home/erast#$HOME#g" "$ROOT/deploy/systemd/app-org.kde.krdpserver.service.d/40-clipfix-preload.conf" \
+    > "$HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/40-clipfix-preload.conf"
 else
   rm -f "$HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/40-clipfix-preload.conf"
 fi

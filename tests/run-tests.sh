@@ -61,6 +61,16 @@ run_static() {
     keys=$(case_block src/PortalSession.cpp KeyRelease)
     if grep -q 'keyDeduplicator.accept' <<<"$keys"; then ok "key events go through KeyEventDeduplicator"; else bad "key events go through KeyEventDeduplicator"; fi
     has src/PortalSession.cpp '"persist_mode"\), PermissionsPersistUntilExplicitlyRevoked' "portal session requests persistent permissions"
+    hasnt src/PortalSession.cpp 'new PortalRequest\(d->' "no portal request subscribes after the call (Response race = black screen)"
+    local n_req n_tok
+    n_req=$(grep -c 'new PortalRequest(' src/PortalSession.cpp)
+    n_tok=$(grep -c '"handle_token"), token' src/PortalSession.cpp)
+    if [ "$n_req" -ge 4 ] && [ "$n_req" = "$n_tok" ]; then ok "every portal request ($n_req) passes the handle_token it pre-subscribes to"; else bad "every portal request passes its handle_token" "requests=$n_req tokens=$n_tok"; fi
+    if awk '/void PortalRequest::start/,/^}/' src/PortalRequest.cpp | awk '/subscribe\(portalRequestPath/ {s=NR} /call\(\)/ {c=NR} END {exit !(s && c && s < c)}'; then
+        ok "PortalRequest subscribes to the predicted path before calling"
+    else
+        bad "PortalRequest subscribes to the predicted path before calling"
+    fi
     has src/PortalSession.cpp 'restore_token' "portal session passes the saved restore token"
     has src/PortalSession.cpp '"cursor_mode"\), 4u' "screencast requests cursor metadata (cursor shape updates)"
 
@@ -75,6 +85,7 @@ run_static() {
     has src/CMakeLists.txt 'VideoStreamHelpers_p.h' "VideoStreamHelpers_p.h listed in KRdp sources"
     has autotests/CMakeLists.txt 'inputfilterstest.cpp' "inputfilterstest registered"
     has autotests/CMakeLists.txt 'videostreamhelperstest.cpp' "videostreamhelperstest registered"
+    has autotests/CMakeLists.txt 'portalrequesttest.cpp' "portalrequesttest registered"
 
     section "Deploy: systemd"
     local execstart
@@ -132,7 +143,7 @@ run_static() {
     check "LICENSES/MIT.txt present" test -s LICENSES/MIT.txt
     for f in deploy scripts docs tests; do has REUSE.toml "\"$f/\*\*\"" "REUSE.toml covers $f/"; done
     local missing=()
-    for f in src/InputFilters_p.h src/VideoStreamHelpers_p.h autotests/*.cpp autotests/CMakeLists.txt; do
+    for f in src/InputFilters_p.h src/VideoStreamHelpers_p.h src/PortalRequest_p.h src/PortalRequest.cpp autotests/*.cpp autotests/CMakeLists.txt; do
         grep -q 'SPDX-License-Identifier' "$f" || missing+=("$f")
     done
     if [ ${#missing[@]} = 0 ]; then ok "new source files carry SPDX headers"; else bad "new source files carry SPDX headers" "${missing[*]}"; fi
@@ -156,7 +167,7 @@ run_unit() {
         return
     fi
     local t
-    for t in inputfilterstest videostreamhelperstest; do
+    for t in inputfilterstest videostreamhelperstest portalrequesttest; do
         local out
         if out=$(QT_QPA_PLATFORM=offscreen "$build/bin/$t" 2>&1); then
             ok "$t: $(grep -o 'Totals: [^,]*, [^,]*' <<<"$out")"
