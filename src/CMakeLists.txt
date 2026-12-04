@@ -27,6 +27,8 @@ target_sources(KRdp PRIVATE
     InputHandler.h
     PeerContext.cpp
     PeerContext_p.h
+    PortalRequest.cpp
+    PortalRequest_p.h
     PortalSession.cpp
     PortalSession.h
     InputFilters_p.h

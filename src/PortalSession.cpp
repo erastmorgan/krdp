@@ -21,6 +21,7 @@
 #include <KSystemClipboard>
 
 #include "InputFilters_p.h"
+#include "PortalRequest_p.h"
 #include "PortalSession_p.h"
 #include "VideoFrame.h"
 #include "krdp_logging.h"
@@ -34,8 +35,6 @@ namespace KRdp
 
 static const QString dbusService = QStringLiteral("org.freedesktop.portal.Desktop");
 static const QString dbusPath = QStringLiteral("/org/freedesktop/portal/desktop");
-static const QString dbusRequestInterface = QStringLiteral("org.freedesktop.portal.Request");
-static const QString dbusResponse = QStringLiteral("Response");
 static const QString dbusSessionInterface = QStringLiteral("org.freedesktop.portal.Session");
 
 const QDBusArgument &operator>>(const QDBusArgument &arg, PortalSessionStream &stream)
@@ -56,25 +55,6 @@ const QDBusArgument &operator>>(const QDBusArgument &arg, PortalSessionStream &s
     arg.endStructure();
 
     return arg;
-}
-
-void PortalRequest::onStarted(QDBusPendingCallWatcher *watcher)
-{
-    QDBusPendingReply<QDBusObjectPath> reply = *watcher;
-    if (!reply.isError()) {
-        QDBusConnection::sessionBus().connect(QString{}, reply.value().path(), dbusRequestInterface, dbusResponse, this, SLOT(onFinished(uint, QVariantMap)));
-    } else {
-        m_callback(-1, {{QStringLiteral("errorMessage"), reply.error().message()}});
-    }
-    watcher->deleteLater();
-}
-
-void PortalRequest::onFinished(uint code, const QVariantMap &result)
-{
-    if (m_context) {
-        m_callback(code, result);
-    }
-    deleteLater();
 }
 
 static QMimeData *cloneMimeData(const QMimeData *data)
@@ -181,11 +161,19 @@ void PortalSession::start()
 {
     qCDebug(KRDP) << "Initializing Freedesktop Portal Session";
 
+    const auto token = createHandleToken();
     auto parameters = QVariantMap{
-        {QStringLiteral("handle_token"), createHandleToken()},
+        {QStringLiteral("handle_token"), token},
         {QStringLiteral("session_handle_token"), createHandleToken()},
     };
-    new PortalRequest(d->remoteInterface->CreateSession(parameters), this, &PortalSession::onCreateSession);
+    new PortalRequest(
+        QDBusConnection::sessionBus(),
+        token,
+        [this, parameters] {
+            return d->remoteInterface->CreateSession(parameters);
+        },
+        this,
+        &PortalSession::onCreateSession);
 }
 
 void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
@@ -293,9 +281,10 @@ void PortalSession::onCreateSession(uint code, const QVariantMap &result)
 
     static const uint PermissionsPersistUntilExplicitlyRevoked = 2;
 
+    const auto token = createHandleToken();
     auto parameters = QVariantMap{
         {QStringLiteral("types"), 7u},
-        {QStringLiteral("handle_token"), createHandleToken()},
+        {QStringLiteral("handle_token"), token},
         {QStringLiteral("persist_mode"), PermissionsPersistUntilExplicitlyRevoked},
     };
     // name is set explicitly as this is also used by the KCM
@@ -313,7 +302,14 @@ void PortalSession::onCreateSession(uint code, const QVariantMap &result)
         parameters[QStringLiteral("restore_token")] = restoreToken;
     }
 
-    new PortalRequest(d->remoteInterface->SelectDevices(d->sessionPath, parameters), this, &PortalSession::onDevicesSelected);
+    new PortalRequest(
+        QDBusConnection::sessionBus(),
+        token,
+        [this, parameters] {
+            return d->remoteInterface->SelectDevices(d->sessionPath, parameters);
+        },
+        this,
+        &PortalSession::onDevicesSelected);
 }
 
 void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
@@ -329,7 +325,8 @@ void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
     // instead of leaving it at the backend's default, which does not
     // include cursor shape updates at all - without this the client's
     // pointer never changes shape.
-    QVariantMap parameters{{QStringLiteral("cursor_mode"), 4u}};
+    const auto token = createHandleToken();
+    QVariantMap parameters{{QStringLiteral("cursor_mode"), 4u}, {QStringLiteral("handle_token"), token}};
     if (virtualMonitor()) {
         parameters[QStringLiteral("types")] = 4u; // VIRTUAL
     } else {
@@ -337,7 +334,14 @@ void PortalSession::onDevicesSelected(uint code, const QVariantMap & /*result*/)
         parameters[QStringLiteral("multiple")] = activeStream() >= 0;
     }
 
-    new PortalRequest(d->screencastInterface->SelectSources(d->sessionPath, parameters), this, &PortalSession::onSourcesSelected);
+    new PortalRequest(
+        QDBusConnection::sessionBus(),
+        token,
+        [this, parameters] {
+            return d->screencastInterface->SelectSources(d->sessionPath, parameters);
+        },
+        this,
+        &PortalSession::onSourcesSelected);
 }
 
 void PortalSession::onSourcesSelected(uint code, const QVariantMap & /*result*/)
@@ -348,10 +352,18 @@ void PortalSession::onSourcesSelected(uint code, const QVariantMap & /*result*/)
         return;
     }
 
+    const auto token = createHandleToken();
     auto parameters = QVariantMap{
-        {QStringLiteral("handle_token"), createHandleToken()},
+        {QStringLiteral("handle_token"), token},
     };
-    new PortalRequest(d->remoteInterface->Start(d->sessionPath, QString{}, parameters), this, &PortalSession::onSessionStarted);
+    new PortalRequest(
+        QDBusConnection::sessionBus(),
+        token,
+        [this, parameters] {
+            return d->remoteInterface->Start(d->sessionPath, QString{}, parameters);
+        },
+        this,
+        &PortalSession::onSessionStarted);
 }
 
 void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
@@ -434,7 +446,5 @@ void PortalSession::onPacketReceived(const PipeWireEncodedStream::Packet &data)
 }
 
 }
-
-#include "moc_PortalSession_p.cpp"
 
 #include "moc_PortalSession.cpp"
