@@ -6,10 +6,11 @@
 
 #include <mutex>
 
-#include <QCoreApplication>
-#include <QKeyEvent>
+#include <optional>
 
-#include <KModifierKeyInfo>
+#include <QDir>
+#include <QFile>
+#include <QKeyEvent>
 
 #include <xkbcommon/xkbcommon.h>
 
@@ -93,13 +94,27 @@ namespace
 // RDP scancode of Caps Lock (not extended).
 constexpr uint16_t CapsLockScanCode = 0x3A;
 
-// The compositor's lock-key state. Created on first use in the main thread
-// and kept for the process lifetime, so it is never destroyed from another
-// thread and already knows the state when the next session syncs.
-KModifierKeyInfo *modifierKeyInfo()
+// The compositor's Caps Lock state, as shown on the keyboard LEDs: KWin keeps
+// the Caps Lock LED of every keyboard in step with its lock state. Returns
+// nullopt when the machine has no keyboard with a readable Caps Lock LED.
+//
+// KModifierKeyInfo is not used: inside krdpserver it always reported Caps
+// Lock off, so every sync from a client with Caps Lock on toggled the server
+// again and Caps Lock kept flipping.
+std::optional<bool> capsLockLedState()
 {
-    static KModifierKeyInfo *info = new KModifierKeyInfo(QCoreApplication::instance());
-    return info;
+    QDir leds(QStringLiteral("/sys/class/leds"));
+    const auto names = leds.entryList({QStringLiteral("*::capslock")}, QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot);
+    std::optional<bool> locked;
+    for (const auto &name : names) {
+        QFile brightness(leds.filePath(name + QStringLiteral("/brightness")));
+        if (!brightness.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const bool on = brightness.readAll().trimmed().toInt() > 0;
+        locked = locked.value_or(false) || on;
+    }
+    return locked;
 }
 }
 
@@ -141,26 +156,27 @@ bool InputHandler::synchronizeEvent(uint32_t flags)
 
 void InputHandler::applyCapsLockSync(bool clientLocked)
 {
-    auto info = modifierKeyInfo();
-    const bool serverKnown = info->knowsKey(Qt::Key_CapsLock);
+    const auto led = capsLockLedState();
+    const bool serverKnown = led.has_value();
 
     bool toggle = false;
     bool serverLocked = false;
     {
         std::lock_guard lock(d->capsLockMutex);
         if (serverKnown) {
-            d->capsLockSync.setServerLocked(info->isKeyLocked(Qt::Key_CapsLock));
+            d->capsLockSync.setServerLocked(*led);
         }
         serverLocked = d->capsLockSync.serverLocked();
         toggle = d->capsLockSync.shouldToggle(clientLocked, Detail::CapsLockSync::Clock::now());
     }
 
     if (!toggle) {
-        qCDebug(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(compositor)" : "(tracked)") << "- no change";
+        qCDebug(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(keyboard LED)" : "(tracked)")
+                      << "- no change";
         return;
     }
 
-    qCInfo(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(compositor)" : "(tracked)")
+    qCInfo(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(keyboard LED)" : "(tracked)")
                  << "- toggling server Caps Lock";
     keyboardEvent(CapsLockScanCode, KBD_FLAGS_DOWN);
     keyboardEvent(CapsLockScanCode, KBD_FLAGS_RELEASE);
