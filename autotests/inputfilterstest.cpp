@@ -112,6 +112,59 @@ private Q_SLOTS:
         KeyEventDeduplicator dedup;
         QVERIFY(dedup.accept(false, 0, 0, KeyEventDeduplicator::Clock::time_point{}));
     }
+
+    // Regression: Caps Lock toggled by itself in sessions from Windows App on
+    // macOS, because SynchronizeEvent was ignored and the server's Caps Lock
+    // drifted from the client's.
+    void capsSyncTogglesOnMismatch()
+    {
+        CapsLockSync sync;
+        sync.setServerLocked(false);
+        const auto t = CapsLockSync::Clock::now();
+        QVERIFY(sync.shouldToggle(true, t));
+        QVERIFY(!sync.shouldToggle(false, t));
+        sync.setServerLocked(true);
+        QVERIFY(sync.shouldToggle(false, t));
+        QVERIFY(!sync.shouldToggle(true, t));
+    }
+
+    // A sync right after a forwarded Caps Lock press must not undo it, even if
+    // the compositor has not applied the press yet.
+    void capsSyncWaitsAfterKeyPress()
+    {
+        CapsLockSync sync;
+        const auto t = CapsLockSync::Clock::now();
+        sync.noteCapsLockKey(true, t);
+        sync.noteCapsLockKey(false, t + 30ms);
+        sync.setServerLocked(false); // compositor still reports the old state
+        QVERIFY(!sync.shouldToggle(true, t + 50ms));
+        QVERIFY(sync.shouldToggle(true, t + CapsLockSync::settleWindow + 1ms));
+    }
+
+    // No sync while Caps Lock is held down on the client.
+    void capsSyncNotWhileKeyDown()
+    {
+        CapsLockSync sync;
+        const auto t = CapsLockSync::Clock::now();
+        sync.noteCapsLockKey(true, t);
+        QVERIFY(!sync.shouldToggle(false, t + 10s));
+    }
+
+    // Without compositor state, presses are counted; autorepeat does not count.
+    void capsSyncTracksPressesWithoutCompositorState()
+    {
+        CapsLockSync sync;
+        const auto t = CapsLockSync::Clock::now();
+        QVERIFY(!sync.serverLocked());
+        sync.noteCapsLockKey(true, t);
+        sync.noteCapsLockKey(true, t + 500ms); // autorepeat
+        sync.noteCapsLockKey(false, t + 600ms);
+        QVERIFY(sync.serverLocked());
+        sync.noteCapsLockKey(true, t + 1s);
+        sync.noteCapsLockKey(false, t + 1100ms);
+        QVERIFY(!sync.serverLocked());
+        QVERIFY(sync.shouldToggle(true, t + 2s));
+    }
 };
 
 QTEST_GUILESS_MAIN(InputFiltersTest)

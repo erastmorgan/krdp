@@ -64,4 +64,74 @@ private:
     Clock::time_point m_lastTime{};
 };
 
+// Caps Lock synchronization for RDP SynchronizeEvent PDUs.
+//
+// The client sends its lock-key state on connect, whenever its window regains
+// focus, and at other points of its choosing. Ignoring these PDUs (as upstream
+// krdp does) lets the server's Caps Lock drift away from the client's: a Caps
+// Lock pressed while the client window was not focused, or a lock state
+// changed by a remapper on the client (Karabiner on macOS), never reaches the
+// server, and from then on the server types in the wrong case.
+//
+// Only Caps Lock is synchronized. macOS clients have no Num Lock and always
+// report it off, which would keep switching the server's Num Lock off.
+//
+// The decision has to tolerate the compositor's lock state lagging behind the
+// key events krdp has just forwarded: a client may send a Caps Lock key press
+// immediately followed by a SynchronizeEvent carrying the new state, before the
+// compositor has applied the press. Toggling then would undo the user's own
+// keypress, so no sync toggles within settleWindow of a forwarded Caps Lock
+// press.
+class CapsLockSync
+{
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto settleWindow = std::chrono::milliseconds(500);
+
+    // Called for every Caps Lock key event forwarded to the compositor,
+    // including the ones synthesized for a sync. Autorepeat presses of a held
+    // key do not toggle Caps Lock and are ignored.
+    void noteCapsLockKey(bool pressed, Clock::time_point now)
+    {
+        if (pressed && !m_keyDown) {
+            m_trackedLocked = !m_trackedLocked;
+            m_lastPress = now;
+            m_hasPress = true;
+        }
+        m_keyDown = pressed;
+    }
+
+    // The server's real lock state, when the compositor reports it.
+    void setServerLocked(bool locked)
+    {
+        m_trackedLocked = locked;
+    }
+
+    // Best known server lock state: the compositor's when it was last
+    // reported, otherwise counted from the forwarded key presses (assuming the
+    // session started unlocked).
+    bool serverLocked() const
+    {
+        return m_trackedLocked;
+    }
+
+    // Returns true when a Caps Lock press/release must be sent to make the
+    // server match clientLocked.
+    bool shouldToggle(bool clientLocked, Clock::time_point now) const
+    {
+        if (m_keyDown) {
+            return false;
+        }
+        if (m_hasPress && (now - m_lastPress) < settleWindow) {
+            return false;
+        }
+        return clientLocked != m_trackedLocked;
+    }
+
+private:
+    bool m_trackedLocked = false;
+    bool m_keyDown = false;
+    bool m_hasPress = false;
+    Clock::time_point m_lastPress{};
+};
 }

@@ -4,10 +4,16 @@
 
 #include "InputHandler.h"
 
+#include <mutex>
+
+#include <QCoreApplication>
 #include <QKeyEvent>
+
+#include <KModifierKeyInfo>
 
 #include <xkbcommon/xkbcommon.h>
 
+#include "InputFilters_p.h"
 #include "PeerContext_p.h"
 
 #include "krdp_logging.h"
@@ -75,7 +81,27 @@ class KRDP_NO_EXPORT InputHandler::Private
 public:
     RdpConnection *session;
     rdpInput *input;
+
+    // Touched from the FreeRDP peer thread (key events) and from the
+    // InputHandler's own thread (sync decisions).
+    std::mutex capsLockMutex;
+    Detail::CapsLockSync capsLockSync;
 };
+
+namespace
+{
+// RDP scancode of Caps Lock (not extended).
+constexpr uint16_t CapsLockScanCode = 0x3A;
+
+// The compositor's lock-key state. Created on first use in the main thread
+// and kept for the process lifetime, so it is never destroyed from another
+// thread and already knows the state when the next session syncs.
+KModifierKeyInfo *modifierKeyInfo()
+{
+    static KModifierKeyInfo *info = new KModifierKeyInfo(QCoreApplication::instance());
+    return info;
+}
+}
 
 InputHandler::InputHandler(KRdp::RdpConnection *session)
     : QObject(nullptr)
@@ -98,10 +124,46 @@ void InputHandler::initialize(rdpInput *input)
     input->UnicodeKeyboardEvent = inputUnicodeKeyboardEvent;
 }
 
-bool InputHandler::synchronizeEvent(uint32_t /*flags*/)
+bool InputHandler::synchronizeEvent(uint32_t flags)
 {
-    // TODO: This syncs caps/num/scroll lock keys, do we actually want to?
+    // Called from the FreeRDP peer thread. The decision runs in this object's
+    // thread (the main thread), after the key events queued before it, and is
+    // dropped if the connection goes away first.
+    const bool clientLocked = flags & KBD_SYNC_CAPS_LOCK;
+    QMetaObject::invokeMethod(
+        this,
+        [this, clientLocked]() {
+            applyCapsLockSync(clientLocked);
+        },
+        Qt::QueuedConnection);
     return true;
+}
+
+void InputHandler::applyCapsLockSync(bool clientLocked)
+{
+    auto info = modifierKeyInfo();
+    const bool serverKnown = info->knowsKey(Qt::Key_CapsLock);
+
+    bool toggle = false;
+    bool serverLocked = false;
+    {
+        std::lock_guard lock(d->capsLockMutex);
+        if (serverKnown) {
+            d->capsLockSync.setServerLocked(info->isKeyLocked(Qt::Key_CapsLock));
+        }
+        serverLocked = d->capsLockSync.serverLocked();
+        toggle = d->capsLockSync.shouldToggle(clientLocked, Detail::CapsLockSync::Clock::now());
+    }
+
+    if (!toggle) {
+        qCDebug(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(compositor)" : "(tracked)") << "- no change";
+        return;
+    }
+
+    qCInfo(KRDP) << "Caps Lock sync: client" << clientLocked << "server" << serverLocked << (serverKnown ? "(compositor)" : "(tracked)")
+                 << "- toggling server Caps Lock";
+    keyboardEvent(CapsLockScanCode, KBD_FLAGS_DOWN);
+    keyboardEvent(CapsLockScanCode, KBD_FLAGS_RELEASE);
 }
 
 bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
@@ -184,6 +246,11 @@ bool InputHandler::keyboardEvent(uint16_t code, uint16_t flags)
     quint32 keycode = GetKeycodeFromVirtualKeyCode(virtualCode, WINPR_KEYCODE_TYPE_EVDEV);
 
     auto type = flags & KBD_FLAGS_RELEASE ? QEvent::KeyRelease : QEvent::KeyPress;
+
+    if (code == CapsLockScanCode && !(flags & KBD_FLAGS_EXTENDED)) {
+        std::lock_guard lock(d->capsLockMutex);
+        d->capsLockSync.noteCapsLockKey(type == QEvent::KeyPress, Detail::CapsLockSync::Clock::now());
+    }
 
     auto event = std::make_shared<QKeyEvent>(type, 0, Qt::KeyboardModifiers{}, keycode, 0, 0);
     Q_EMIT inputEvent(event);
