@@ -125,7 +125,11 @@ public:
         if (m_hasPress && (now - m_lastPress) < settleWindow) {
             return false;
         }
-        return clientLocked != m_trackedLocked;
+        // One-way: a sync only ever turns the server's Caps Lock off. Windows
+        // App 11.4 on macOS repeatedly reports Caps Lock on while the Mac's is
+        // off, and trusting that switched Caps Lock on in the session over and
+        // over. A Caps Lock wanted on is still turned on by the key itself.
+        return !clientLocked && m_trackedLocked;
     }
 
 private:

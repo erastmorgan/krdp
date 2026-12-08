@@ -114,14 +114,15 @@ private Q_SLOTS:
     }
 
     // Regression: Caps Lock toggled by itself in sessions from Windows App on
-    // macOS, because SynchronizeEvent was ignored and the server's Caps Lock
-    // drifted from the client's.
-    void capsSyncTogglesOnMismatch()
+    // macOS. First SynchronizeEvent was ignored and the server drifted from
+    // the client; then Windows App 11.4 was found to report Caps Lock on while
+    // the Mac's was off. Syncs therefore only ever turn Caps Lock off.
+    void capsSyncOnlyTurnsOff()
     {
         CapsLockSync sync;
         sync.setServerLocked(false);
         const auto t = CapsLockSync::Clock::now();
-        QVERIFY(sync.shouldToggle(true, t));
+        QVERIFY(!sync.shouldToggle(true, t)); // never switched on by a sync
         QVERIFY(!sync.shouldToggle(false, t));
         sync.setServerLocked(true);
         QVERIFY(sync.shouldToggle(false, t));
@@ -136,9 +137,9 @@ private Q_SLOTS:
         const auto t = CapsLockSync::Clock::now();
         sync.noteCapsLockKey(true, t);
         sync.noteCapsLockKey(false, t + 30ms);
-        sync.setServerLocked(false); // compositor still reports the old state
-        QVERIFY(!sync.shouldToggle(true, t + 50ms));
-        QVERIFY(sync.shouldToggle(true, t + CapsLockSync::settleWindow + 1ms));
+        sync.setServerLocked(true); // compositor still reports the old state
+        QVERIFY(!sync.shouldToggle(false, t + 50ms));
+        QVERIFY(sync.shouldToggle(false, t + CapsLockSync::settleWindow + 1ms));
     }
 
     // No sync while Caps Lock is held down on the client.
@@ -163,7 +164,10 @@ private Q_SLOTS:
         sync.noteCapsLockKey(true, t + 1s);
         sync.noteCapsLockKey(false, t + 1100ms);
         QVERIFY(!sync.serverLocked());
-        QVERIFY(sync.shouldToggle(true, t + 2s));
+        QVERIFY(!sync.shouldToggle(true, t + 2s));
+        sync.noteCapsLockKey(true, t + 3s);
+        sync.noteCapsLockKey(false, t + 3100ms);
+        QVERIFY(sync.shouldToggle(false, t + 4s));
     }
 };
 
