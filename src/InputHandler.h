@@ -61,6 +61,8 @@ private:
     bool synchronizeEvent(uint32_t flags);
     // Makes the server's Caps Lock match the client's; runs in this object's thread.
     void applyCapsLockSync(bool clientLocked);
+    // Sends the server's lock-key LEDs to the client when they change.
+    void updateKeyboardIndicators();
     /**
      * Called when a new mouse event was sent.
      *

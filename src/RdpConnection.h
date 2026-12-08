@@ -109,6 +109,7 @@ private:
     friend class VideoStream;
     friend class NetworkDetection;
     friend class Clipboard;
+    friend class InputHandler;
 
     void setState(State newState);
     void initialize();

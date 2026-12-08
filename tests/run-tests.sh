@@ -61,7 +61,8 @@ run_static() {
     keys=$(case_block src/PortalSession.cpp KeyRelease)
     if grep -q 'keyDeduplicator.accept' <<<"$keys"; then ok "key events go through KeyEventDeduplicator"; else bad "key events go through KeyEventDeduplicator"; fi
     has src/InputHandler.cpp 'KBD_SYNC_CAPS_LOCK' "SynchronizeEvent syncs Caps Lock (it drifted from the client when ignored)"
-    hasnt src/InputHandler.cpp 'KBD_SYNC_NUM_LOCK' "SynchronizeEvent leaves Num Lock alone (macOS clients always report it off)"
+    hasnt src/InputHandler.cpp 'flags & KBD_SYNC_NUM_LOCK' "SynchronizeEvent leaves Num Lock alone (macOS clients always report it off)"
+    has src/InputHandler.cpp 'SetKeyboardIndicators\(' "server lock keys are reported to the client (Windows App otherwise guesses Caps Lock)"
     has src/PortalSession.cpp '"persist_mode"\), PermissionsPersistUntilExplicitlyRevoked' "portal session requests persistent permissions"
     hasnt src/PortalSession.cpp 'new PortalRequest\(d->' "no portal request subscribes after the call (Response race = black screen)"
     local n_req n_tok
