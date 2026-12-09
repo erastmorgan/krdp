@@ -113,61 +113,35 @@ private Q_SLOTS:
         QVERIFY(dedup.accept(false, 0, 0, KeyEventDeduplicator::Clock::time_point{}));
     }
 
-    // Regression: Caps Lock toggled by itself in sessions from Windows App on
-    // macOS. First SynchronizeEvent was ignored and the server drifted from
-    // the client; then Windows App 11.4 was found to report Caps Lock on while
-    // the Mac's was off. Syncs therefore only ever turn Caps Lock off.
-    void capsSyncOnlyTurnsOff()
+    // Regression: Caps Lock switched by itself in sessions from Windows App on
+    // macOS, which sends Caps Lock presses of its own. The client's Caps Lock
+    // key is dropped; F13 (Caps Lock on the Mac, via Karabiner) toggles it.
+    void clientCapsLockDropped()
     {
-        CapsLockSync sync;
-        sync.setServerLocked(false);
-        const auto t = CapsLockSync::Clock::now();
-        QVERIFY(!sync.shouldToggle(true, t)); // never switched on by a sync
-        QVERIFY(!sync.shouldToggle(false, t));
-        sync.setServerLocked(true);
-        QVERIFY(sync.shouldToggle(false, t));
-        QVERIFY(!sync.shouldToggle(true, t));
+        QCOMPARE(clientScanCode(capsLockScanCode, false), quint16(0));
     }
 
-    // A sync right after a forwarded Caps Lock press must not undo it, even if
-    // the compositor has not applied the press yet.
-    void capsSyncWaitsAfterKeyPress()
+    void clientF13IsCapsLock()
     {
-        CapsLockSync sync;
-        const auto t = CapsLockSync::Clock::now();
-        sync.noteCapsLockKey(true, t);
-        sync.noteCapsLockKey(false, t + 30ms);
-        sync.setServerLocked(true); // compositor still reports the old state
-        QVERIFY(!sync.shouldToggle(false, t + 50ms));
-        QVERIFY(sync.shouldToggle(false, t + CapsLockSync::settleWindow + 1ms));
+        QCOMPARE(clientScanCode(f13ScanCode, false), capsLockScanCode);
     }
 
-    // No sync while Caps Lock is held down on the client.
-    void capsSyncNotWhileKeyDown()
+    // Extended keys sharing these scancodes, and all other keys, pass through.
+    void clientOtherKeysUnchanged_data()
     {
-        CapsLockSync sync;
-        const auto t = CapsLockSync::Clock::now();
-        sync.noteCapsLockKey(true, t);
-        QVERIFY(!sync.shouldToggle(false, t + 10s));
+        QTest::addColumn<quint16>("code");
+        QTest::addColumn<bool>("extended");
+        QTest::newRow("A") << quint16(0x1E) << false;
+        QTest::newRow("left shift") << quint16(0x2A) << false;
+        QTest::newRow("F12") << quint16(0x58) << false;
+        QTest::newRow("extended 0x3A") << capsLockScanCode << true;
+        QTest::newRow("extended 0x64") << f13ScanCode << true;
     }
-
-    // Without compositor state, presses are counted; autorepeat does not count.
-    void capsSyncTracksPressesWithoutCompositorState()
+    void clientOtherKeysUnchanged()
     {
-        CapsLockSync sync;
-        const auto t = CapsLockSync::Clock::now();
-        QVERIFY(!sync.serverLocked());
-        sync.noteCapsLockKey(true, t);
-        sync.noteCapsLockKey(true, t + 500ms); // autorepeat
-        sync.noteCapsLockKey(false, t + 600ms);
-        QVERIFY(sync.serverLocked());
-        sync.noteCapsLockKey(true, t + 1s);
-        sync.noteCapsLockKey(false, t + 1100ms);
-        QVERIFY(!sync.serverLocked());
-        QVERIFY(!sync.shouldToggle(true, t + 2s));
-        sync.noteCapsLockKey(true, t + 3s);
-        sync.noteCapsLockKey(false, t + 3100ms);
-        QVERIFY(sync.shouldToggle(false, t + 4s));
+        QFETCH(quint16, code);
+        QFETCH(bool, extended);
+        QCOMPARE(clientScanCode(code, extended), code);
     }
 };
 
